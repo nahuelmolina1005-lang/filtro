@@ -1,0 +1,199 @@
+name: Compilar APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+          cache-provider: basic
+      - name: Crear el proyecto
+        run: |
+          mkdir -p app/src/main/java/ar/filtro
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.7.3' apply false
+            id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application'
+            id 'org.jetbrains.kotlin.android'
+          }
+          android {
+            namespace 'ar.filtro'
+            compileSdk 35
+            defaultConfig {
+              applicationId 'ar.filtro'
+              minSdk 29
+              targetSdk 35
+              versionCode 1
+              versionName '0.1'
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="Filtro Familiar"
+                android:theme="@android:style/Theme.DeviceDefault.DayNight">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".FilterService" android:exported="false"
+                  android:permission="android.permission.BIND_VPN_SERVICE">
+                <intent-filter>
+                  <action android:name="android.net.VpnService"/>
+                </intent-filter>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/ar/filtro/FilterService.kt <<'EOF'
+          package ar.filtro
+
+          import android.content.Intent
+          import android.net.VpnService
+          import android.os.ParcelFileDescriptor
+          import android.system.OsConstants
+
+          class FilterService : VpnService() {
+              companion object { var active = false }
+              private var tunnel: ParcelFileDescriptor? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == "STOP") {
+                      close()
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (tunnel == null) {
+                      // Solo cambia el DNS: el resto del tráfico no pasa por la app
+                      tunnel = try { Builder()
+                          .setSession("Filtro Familiar")
+                          .addAddress("10.111.0.1", 32)
+                          .addDnsServer("185.228.168.168")
+                          .addDnsServer("185.228.169.168")
+                          .allowFamily(OsConstants.AF_INET)
+                          .allowFamily(OsConstants.AF_INET6)
+                          .establish()
+                      } catch (e: Exception) { null }
+                      active = tunnel != null
+                  }
+                  return START_STICKY
+              }
+
+              private fun close() {
+                  tunnel?.close()
+                  tunnel = null
+                  active = false
+              }
+
+              override fun onRevoke() {
+                  close()
+                  super.onRevoke()
+              }
+
+              override fun onDestroy() {
+                  close()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/ar/filtro/MainActivity.kt <<'EOF'
+          package ar.filtro
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var button: Button
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  status = TextView(this).apply {
+                      textSize = 24f
+                      gravity = Gravity.CENTER
+                      setPadding(0, 0, 0, 64)
+                  }
+                  button = Button(this).apply { setOnClickListener { toggle() } }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(64, 64, 64, 64)
+                      addView(status)
+                      addView(button)
+                  })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun toggle() {
+                  if (FilterService.active) {
+                      startService(Intent(this, FilterService::class.java).setAction("STOP"))
+                      refreshLater()
+                  } else {
+                      val permission = VpnService.prepare(this)
+                      if (permission != null) startActivityForResult(permission, 1)
+                      else start()
+                  }
+              }
+
+              override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+                  if (request == 1 && result == RESULT_OK) start()
+              }
+
+              private fun start() {
+                  startService(Intent(this, FilterService::class.java))
+                  refreshLater()
+              }
+
+              private fun refreshLater() { button.postDelayed({ refresh() }, 500) }
+
+              private fun refresh() {
+                  status.text = if (FilterService.active) "Protección activada" else "Protección desactivada"
+                  button.text = if (FilterService.active) "Desactivar" else "Activar protección"
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v7
+        with:
+          name: filtro-familiar-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
